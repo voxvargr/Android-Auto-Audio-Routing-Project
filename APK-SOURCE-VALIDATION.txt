@@ -1,0 +1,136 @@
+AAARP APK SOURCE RECOVERY AND REPAIR
+Date: 2026-10-28, America/Chicago
+Branch: codex/apk-0.2.2-repair
+Validation status: repaired source build, local tests, lint and APK verification passed.
+
+BASELINE AND PROVENANCE
+The migration checkout main at 74c7f33 was based on the older 7a60777 app.
+Active app/module source and current README were recovered from:
+  feature/consistent-perceived-loudness
+  60cd1adc7c8ce3b1793b0e0a56a4104d78076dd5
+An isolated build of that commit succeeded across all five modules: 128 tests
+passed (120 app, 6 hook, 2 common), no failures/errors/skips; lint had 0 errors
+and 61 warnings. The two helper APK modules have no separate unit tests.
+
+Supplied current main APK: dev.voxvargr.aaarp 0.2.2/code 4
+  SHA256 2B63A79B5F271574CBAC5B9FAFAEE6A4DE2A763B507EC7698FB68CB21EB64379
+Supplied Volume up: dev.voxvargr.aaarp.volumeup 0.1.0/code 1
+  SHA256 0C7EA320234DBFA37139A7E1234B9A8279616A52F85D8553614CADC43071B5B5
+Supplied Volume down: dev.voxvargr.aaarp.volumedown 0.1.0/code 1
+  SHA256 11DD712C6386CB0DE9889C065414FDD32966E01B205D87CF39629EA6F89869E9
+Supplied Trust Hook: dev.voxvargr.aaarp.aatrusthook 0.6.0/code 6
+  SHA256 2003A1D66C1DF361D152EEA61BAE165B773FD5E1FA911FB3A0BBF37088FCAB0F
+All supplied APK signatures validate. Main and both helpers share certificate:
+  30f2b9d78da9ceda52152550df4af164404f545d21bfca6a519825e5fbb1c739
+Original hook certificate:
+  015fb2c9528859464613f0373f89614eb0659a1e183d8a5241f3a5db8932064b
+
+Every DEX in the main app and both helpers matches the isolated rebuild byte for
+byte. All their other ZIP entries match except META-INF/CERT.RSA. The complete
+APK bytes differ because signing material differs; do not describe them as the
+same signed APK. This is direct compiled-code and resource provenance for the
+main app and helpers, not an inference from version labels.
+
+Hook classes.dex, classes3.dex and all non-code ZIP entries match. classes2.dex
+contains the same 9 classes and 50 methods: 46 exact after debug suppression,
+2 differ only in nops, 1 has equivalent branch layout, and applyAdaptiveDockShortcut
+has a broader outer exception handler in recovered source. Its normal path and
+trust restrictions match. The original APK can propagate exceptions from shortcut
+selection or failure reporting that the recovery build swallows. This difference
+is retained deliberately; full hook equivalence or physical compatibility is not
+claimed. The original supplied signed Hook 0.6.0 remains the device reference.
+
+CONFIRMED ORIGINAL DEFECTS AND REPAIRS
+1. A settings transition could invalidate the previous audio-tweak cleanup while
+   replacing its ownership flags. An extracted-method host scheduling proof left
+   mocked SystemUI focus suppressed even after Stop. Repaired code serializes
+   complete cleanup/apply transitions, tracks verified applied state and retries
+   failures without losing cleanup ownership.
+2. The root pin script ignored a rejected role command, blocked Gearhead focus
+   anyway and returned success. An extracted-script proof with local cmd/dumpsys
+   mocks reproduced all three outcomes. The repaired backend requires advertised
+   commands and readable verified state before blocking focus, and restores only
+   state it owns. Unsupported implementations report failure explicitly. A live
+   session/call/Assistant guard is checked before mutations and after blocking
+   discovery/readback; cancelling an in-flight request invokes owned rollback.
+3. The actual compiled route selector chose an earpiece or another headset when
+   the saved Bluetooth communication target was unavailable. Selection now returns
+   no route for an unavailable configured target or stale explicit selection.
+4. The current phone diagnostic has the same main APK SHA256 above. At about
+   05:49:25 CDT it shows AAARP selecting Jensen SCO while media and Assistant are
+   idle; at 05:49:29.686 it releases on playback and SCO disconnects at 05:49:30.300.
+   With Avoid call-quality Bluetooth enabled, idle, playback, long pauses and
+   reconnects no longer authorize an automatic SCO request. Manual Apply also
+   honors that setting. Real calls and Assistant remain protected; passive
+   hotword activity is not communication authorization. Cleanup checks ownership
+   and active communication guards. The preference key and profile data are kept.
+
+These repairs are built as main app 0.2.3/code 5. Loudness processing, the private
+48-hour history, volume shortcuts, notification controls, GPS warmup, profiles and
+disconnect handling are retained from the matching baseline.
+
+PRESERVATION AND SIGNING
+The 67 EOL-converted historical working copies were backed up locally, then
+refreshed from exact verified committed blobs. All 111 preservation hashes pass.
+The two pre-existing deleted dated root handoffs remain untouched.
+Original supplied APKs were not modified. No app installation, uninstall, root
+device command, phone setting change, commit or push was performed.
+New machine debug certificate:
+  5698d734ba882adcc3e19e3b059fb771de945dfd85fb8991b96b8bf095c5a3db
+This differs from the supplied main/helpers and hook. These debug builds cannot
+update those packages in place. Never uninstall automatically after a mismatch.
+Before an intentional signing transition, export fresh settings and preserve the
+installed artifacts and device access state; main and both helpers must form one
+consistently signed set. See DEVICE-MIGRATION.md. Original signed Hook 0.6.0 can
+remain installed when its unchanged bridge is used.
+
+EVIDENCE AND REMAINING ACCEPTANCE
+Local evidence, build logs, APK entry hashes, disassembly, host reproducers and
+the EOL backup are under .gradle/apk-audit/ (ignored machine-local outputs).
+FINAL VERIFICATION
+Command: gradlew.bat assembleDebug testDebugUnitTest lintDebug --continue --console=plain
+Result: BUILD SUCCESSFUL.
+179 tests in 27 suites passed: 171 app, 6 hook, 2 common. No failures, errors or
+skips. The two helper APK modules have no separate unit tests. This includes
+12 executable scheduling/ownership tests, 30 mock-backend root tests, 7 route
+selection tests and 6 idle-SCO policy tests. Four earlier tests that explicitly
+allowed reopening idle SCO after 15 seconds were replaced by the new policy.
+Lint: 0 errors and 61 warnings (48 app, 6 hook, 3 each helper, 1 common).
+The first repaired build caught a Map.putIfAbsent API24 call; it was replaced
+with minSdk23-compatible code. No minimum API increase or lint suppression.
+All four APK signatures and ZIP alignment verify; all use the new certificate
+recorded above. Main manifest reports 0.2.3/code 5, minSdk23/targetSdk36.
+Both preservation manifests pass: 111 files. git diff --check passed.
+Original supplied APK hashes were rechecked and remain unchanged.
+
+Built artifacts, paths relative to this repository:
+  app/build/outputs/apk/debug/app-debug.apk
+    SHA256 148E2705F7FF1BE12BC50B1A3328BDA1E31644F509CDF1041B88C664DC5D8375
+  volume-up/build/outputs/apk/debug/volume-up-debug.apk
+    SHA256 4CD2FEDF8220C0C84298595D2507A289D308A303F73FFF35160F724BD07CF694
+  volume-down/build/outputs/apk/debug/volume-down-debug.apk
+    SHA256 D7DC6A661099E0D60958567C15D51D1A4D7B30AA5F79B13918B4B9121D90514A
+  aa-trust-hook/build/outputs/apk/debug/aa-trust-hook-debug.apk
+    SHA256 6EA3B4017D85E4B52A35541F953AC24203D603FE3E95A856BA841023CA1581BC
+
+Source/build/resource/test manifest: .gradle/apk-audit/fixed-source-manifest.json.
+It records 95 paths against the matched baseline: 82 are retained unchanged;
+the other 13 are the version/fix files, new policies/tests and retired SCO test.
+APK signatures/hashes and per-suite counts are saved in fixed-artifacts.json and
+fixed-test-suites.json beside fixed-final-build.log. Original matching results
+remain in zip-comparison.json and hook-semantic/REVIEW.txt.
+
+Ownership records are in memory. A process kill during a verified root tweak can
+lose restoration context. Pre-existing focus policies left by older versions
+are not blindly reset; a phone check must establish their intended state before
+recovery. Individual external shell commands cannot be atomically cancelled,
+so protected state is checked immediately before and afterward with rollback.
+Stock Android16's AudioManagerShellCommand does not implement the strategy-role
+commands used by the earlier app; unsupported devices now report that truthfully:
+https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-release/services/core/java/com/android/server/audio/AudioManagerShellCommand.java
+
+No physical phone/vehicle acceptance was performed. Truck testing must cover
+idle and reconnect, pause/resume beyond 15 seconds, actual heard music quality,
+incoming/outgoing calls in both directions, Assistant listening/voice reply,
+navigation prompts, target missing, Stop/disconnect and return to music. A host
+policy test, build or successful command result does not prove those outcomes.

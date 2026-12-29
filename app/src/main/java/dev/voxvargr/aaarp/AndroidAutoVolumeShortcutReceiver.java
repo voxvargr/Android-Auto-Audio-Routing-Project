@@ -72,9 +72,11 @@ public final class AndroidAutoVolumeShortcutReceiver extends BroadcastReceiver {
             }
         });
         boolean useRoot = AppPrefs.get(context).getBoolean(AppPrefs.USE_ROOT, false);
+        MediaSongObserver.Snapshot songAtTap = MediaSongObserver.snapshot();
         MusicVolumeStepper.Result result = stepper.step(direction, useRoot);
         if (result.shouldProtectManualIntent()) {
             ManualMediaVolumeTracker.markSuccessfulStep();
+            if (result.changed()) RidingController.explicitVolumeStep(result.before(), result.after(), songAtTap);
         }
         AutoLogWriter.append(
                 context,

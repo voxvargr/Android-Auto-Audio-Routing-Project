@@ -25,3 +25,24 @@ signing.properties
 
 # Preserve one historical APK as evidence only.
 !migration/prior-preparation/reference/app-debug.apk
+
+# Shared Android APK release automation
+.gradle/
+**/build/
+local.properties
+key.properties
+keystore.properties
+signing.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+.codex-attachments/
+*.apk
+*.aab
+
+.codex-remote-attachments/

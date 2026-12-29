@@ -50,7 +50,7 @@ final class ProfileSettings {
         SharedPreferences prefs = AppPrefs.get(context);
         String activeId = activeProfileId(context);
         SharedPreferences.Editor editor = prefs.edit().putString(key, safeValue);
-        if (!DEFAULT_PROFILE_ID.equals(activeId)) {
+        if (!DEFAULT_PROFILE_ID.equals(activeId) || RidingSettings.isPreference(key)) {
             editor.putString(profileKey(activeId, key), safeValue);
         }
         editor.apply();
@@ -70,7 +70,7 @@ final class ProfileSettings {
         SharedPreferences prefs = AppPrefs.get(context);
         String activeId = activeProfileId(context);
         SharedPreferences.Editor editor = prefs.edit().putBoolean(key, value);
-        if (!DEFAULT_PROFILE_ID.equals(activeId)) {
+        if (!DEFAULT_PROFILE_ID.equals(activeId) || RidingSettings.isPreference(key)) {
             editor.putBoolean(profileKey(activeId, key), value);
         }
         editor.apply();
@@ -150,9 +150,10 @@ final class ProfileSettings {
         copyProfileBoolean(prefs, editor, safeId, AppPrefs.MUTE_NOTIFICATIONS_DURING_PLAYBACK, false);
         copyProfileBoolean(prefs, editor, safeId, AppPrefs.MUTE_NOTIFICATIONS_DURING_PLAYBACK_ALWAYS, false);
         copyProfileBoolean(prefs, editor, safeId, AppPrefs.NORMALIZE_MEDIA_DURING_ANDROID_AUTO, false);
-        copyProfileBoolean(prefs, editor, safeId, AppPrefs.NORMALIZE_MEDIA_ALWAYS, false);
-        copyProfileBoolean(prefs, editor, safeId, AppPrefs.MEDIA_VOLUME_FLOOR_FALLBACK, false);
-        copyProfileBoolean(prefs, editor, safeId, AppPrefs.MEDIA_DYNAMICS_PROCESSING, false);
+        copyProfileBoolean(prefs, editor, safeId, AppPrefs.NORMALIZE_MEDIA_ALWAYS, true);
+        copyProfileString(prefs, editor, safeId, AppPrefs.MEDIA_LEVELER_MODE);
+        RidingSettings.loadProfile(prefs, editor, safeId);
+        editor.remove(AppPrefs.MEDIA_VOLUME_FLOOR_FALLBACK);
         editor.putString(ACTIVE_PROFILE_ID, safeId);
         editor.apply();
     }
@@ -176,9 +177,9 @@ final class ProfileSettings {
                 getBoolean(prefs, profileId, AppPrefs.MUTE_NOTIFICATIONS_DURING_PLAYBACK, false),
                 getBoolean(prefs, profileId, AppPrefs.MUTE_NOTIFICATIONS_DURING_PLAYBACK_ALWAYS, false),
                 getBoolean(prefs, profileId, AppPrefs.NORMALIZE_MEDIA_DURING_ANDROID_AUTO, false),
-                getBoolean(prefs, profileId, AppPrefs.NORMALIZE_MEDIA_ALWAYS, false),
-                getBoolean(prefs, profileId, AppPrefs.MEDIA_VOLUME_FLOOR_FALLBACK, false),
-                getBoolean(prefs, profileId, AppPrefs.MEDIA_DYNAMICS_PROCESSING, false),
+                getBoolean(prefs, profileId, AppPrefs.NORMALIZE_MEDIA_ALWAYS, true),
+                false,
+                getString(prefs, profileId, AppPrefs.MEDIA_LEVELER_MODE, MediaLevelerProfile.DEFAULT_MODE),
                 profileId
         );
     }
@@ -271,9 +272,13 @@ final class ProfileSettings {
         putProfileBoolean(prefs, editor, profileId, AppPrefs.MUTE_NOTIFICATIONS_DURING_PLAYBACK, false);
         putProfileBoolean(prefs, editor, profileId, AppPrefs.MUTE_NOTIFICATIONS_DURING_PLAYBACK_ALWAYS, false);
         putProfileBoolean(prefs, editor, profileId, AppPrefs.NORMALIZE_MEDIA_DURING_ANDROID_AUTO, false);
-        putProfileBoolean(prefs, editor, profileId, AppPrefs.NORMALIZE_MEDIA_ALWAYS, false);
-        putProfileBoolean(prefs, editor, profileId, AppPrefs.MEDIA_VOLUME_FLOOR_FALLBACK, false);
-        putProfileBoolean(prefs, editor, profileId, AppPrefs.MEDIA_DYNAMICS_PROCESSING, false);
+        putProfileBoolean(prefs, editor, profileId, AppPrefs.NORMALIZE_MEDIA_ALWAYS, true);
+        putProfileString(prefs, editor, profileId, AppPrefs.MEDIA_LEVELER_MODE);
+        putProfileBoolean(prefs, editor, profileId, AppPrefs.RIDING_VOLUME, false);
+        putProfileBoolean(prefs, editor, profileId, AppPrefs.RIDING_SONG_LEARNING, false);
+        putProfileBoolean(prefs, editor, profileId, AppPrefs.RIDING_EQ, false);
+        putProfileString(prefs, editor, profileId, AppPrefs.RIDING_SPEED_BOOST);
+        putProfileString(prefs, editor, profileId, AppPrefs.RIDING_CEILING);
     }
 
     private static void putProfileString(SharedPreferences prefs, SharedPreferences.Editor editor,
@@ -344,7 +349,7 @@ final class ProfileSettings {
         }
     }
 
-    private static String profileKey(String profileId, String key) {
+    static String profileKey(String profileId, String key) {
         return PROFILE_PREFIX + cleanProfileId(profileId) + "_" + key;
     }
 
@@ -384,7 +389,7 @@ final class ProfileSettings {
         final boolean normalizeMediaDuringAndroidAuto;
         final boolean normalizeMediaAlways;
         final boolean mediaVolumeFloorFallback;
-        final boolean mediaDynamicsProcessing;
+        final String mediaLevelerMode;
         final String profileId;
 
         MonitorSettings(String selectedDeviceKey, String preferredBluetoothTarget, boolean watchdogMode,
@@ -397,7 +402,7 @@ final class ProfileSettings {
                         boolean muteNotificationsDuringPlayback,
                         boolean muteNotificationsDuringPlaybackAlways,
                         boolean normalizeMediaDuringAndroidAuto, boolean normalizeMediaAlways,
-                        boolean mediaVolumeFloorFallback, boolean mediaDynamicsProcessing,
+                        boolean mediaVolumeFloorFallback, String mediaLevelerMode,
                         String profileId) {
             this.selectedDeviceKey = selectedDeviceKey;
             this.preferredBluetoothTarget = preferredBluetoothTarget;
@@ -417,8 +422,10 @@ final class ProfileSettings {
             this.muteNotificationsDuringPlaybackAlways = muteNotificationsDuringPlaybackAlways;
             this.normalizeMediaDuringAndroidAuto = normalizeMediaDuringAndroidAuto;
             this.normalizeMediaAlways = normalizeMediaAlways;
-            this.mediaVolumeFloorFallback = mediaVolumeFloorFallback;
-            this.mediaDynamicsProcessing = mediaDynamicsProcessing;
+            // Kept as a compatibility field until all service diagnostics are updated.
+            // The constructor is always passed false and no profile can persist this option.
+            this.mediaVolumeFloorFallback = false;
+            this.mediaLevelerMode = MediaLevelerProfile.normalizeMode(mediaLevelerMode);
             this.profileId = profileId;
         }
     }

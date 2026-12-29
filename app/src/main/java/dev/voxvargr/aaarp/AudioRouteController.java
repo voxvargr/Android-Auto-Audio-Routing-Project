@@ -4,30 +4,32 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
+import android.media.audiofx.AudioEffect;
 import android.media.audiofx.DynamicsProcessing;
 import android.media.audiofx.LoudnessEnhancer;
 import android.os.Build;
 
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 
 final class AudioRouteController {
     private static final int GLOBAL_AUDIO_SESSION = 0;
-    private static final int MEDIA_BOOST_GAIN_MB = 1200;
-    private static final float DYNAMICS_INPUT_GAIN_DB = 4.0f;
-    private static final float DYNAMICS_MBC_PRE_GAIN_DB = 6.0f;
-    private static final float DYNAMICS_MBC_POST_GAIN_DB = 1.5f;
-    private static final float DYNAMICS_MBC_THRESHOLD_DB = -32.0f;
-    private static final float DYNAMICS_MBC_RATIO = 2.8f;
-    private static final float DYNAMICS_LIMITER_THRESHOLD_DB = -1.0f;
-    private static final float DYNAMICS_LIMITER_RATIO = 10.0f;
 
     private final Context context;
     private final AudioManager audioManager;
     private final RootShell rootShell;
     private LoudnessEnhancer mediaBoost;
     private DynamicsProcessing dynamicsBoost;
+    private boolean dynamicsRidingEqArchitecture;
+    private float dynamicsAppliedInputGainDb;
+    private boolean dynamicsAppliedRidingEqEnabled;
+    private float dynamicsAppliedRidingEqSpeedMps;
+    private MediaLevelerProfile activeDynamicsProfile;
+    private boolean ridingEqRequested;
+    private float ridingEqSpeedMps;
+    private String ridingEqDetail = "ridingEq=off";
+    private MediaLevelerActivation activeMediaLevelerActivation =
+            MediaLevelerActivation.off(MediaLevelerProfile.MODE_OFF, "not_requested");
     private String ownedCommunicationRouteKey;
 
     AudioRouteController(Context context) {
@@ -97,13 +99,29 @@ final class AudioRouteController {
     }
 
     private RoutingResult applyPreferredRoute(String selectedKey, String preferredBluetoothTarget, boolean forceApply) {
-        List<RouteDevice> routeDevices = listRouteDevices();
-        RouteDevice selected = findSelected(routeDevices, selectedKey, preferredBluetoothTarget);
+        List<RouteDevice> routeDevices;
+        RouteDevice selected;
+        try {
+            routeDevices = listRouteDevices();
+            selected = findSelected(routeDevices, selectedKey, preferredBluetoothTarget);
+        } catch (RuntimeException e) {
+            return new RoutingResult(false, "Could not enumerate communication routes: " + shortMessage(e));
+        }
         StringBuilder log = new StringBuilder();
 
-        if (isCallOrCommunicationActive()) {
-            log.append("Call/ring/communication mode is active; AAARP left the route alone.\n");
-            log.append("Audio mode: ").append(audioModeSummary()).append('\n');
+        try {
+            if (isCallOrCommunicationActive()) {
+                log.append("Call/ring/communication mode is active; AAARP left the route alone.\n");
+                log.append("Audio mode: ").append(audioModeSummary()).append('\n');
+                return new RoutingResult(false, log.toString());
+            }
+        } catch (RuntimeException e) {
+            return new RoutingResult(false, "Could not verify a safe audio mode; route left unchanged: " + shortMessage(e));
+        }
+
+        if (selected == null) {
+            log.append("The saved communication route is not available; AAARP left the route alone.\n");
+            appendBluetoothRoutes(log, routeDevices);
             return new RoutingResult(false, log.toString());
         }
 
@@ -116,16 +134,17 @@ final class AudioRouteController {
             }
         }
         log.append("Selected route: ").append(selected.detailLabel()).append('\n');
-        log.append("Android Auto installed: ").append(AndroidAutoStatus.isInstalled(context) ? "yes" : "no").append('\n');
-
-        if (!forceApply && isCurrentRoute(selected)) {
-            log.append("Monitor check: selected route is already current; no reset needed.\n");
-            return new RoutingResult(true, log.toString());
-        }
-
         log.append("Public route layer: ");
 
         try {
+            log.append("Android Auto installed: ").append(AndroidAutoStatus.isInstalled(context) ? "yes" : "no").append('\n');
+            if (!forceApply && isCurrentRoute(selected)) {
+                log.append("Monitor check: selected route is already current; no reset needed.\n");
+                return new RoutingResult(true, log.toString());
+            }
+            if (isCallOrCommunicationActive()) {
+                return new RoutingResult(false, log.append("Communication became active; route left unchanged.\n").toString());
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && selected.isRealDevice()) {
                 AudioDeviceInfo device = findCommunicationDevice(selected);
                 if (device == null) {
@@ -162,14 +181,20 @@ final class AudioRouteController {
     }
 
     boolean clearOwnedRouteIfCurrentBluetoothSco() {
-        if (ownedCommunicationRouteKey == null || !isCurrentCommunicationRouteOwned()) {
+        // Recheck here as well as at the caller: a call/Assistant mode can begin
+        // between the monitor deciding to release and reaching the controller.
+        try {
+            if (isCallOrCommunicationActive()
+                    || ownedCommunicationRouteKey == null
+                    || !isCurrentCommunicationRouteOwned()
+                    || !isCurrentCommunicationRouteBluetoothSco()) {
+                return false;
+            }
+            clearRoute();
+            return true;
+        } catch (RuntimeException unsafeState) {
             return false;
         }
-        if (!isCurrentCommunicationRouteBluetoothSco()) {
-            return false;
-        }
-        clearRoute();
-        return true;
     }
 
     String currentCommunicationDevice() {
@@ -228,12 +253,33 @@ final class AudioRouteController {
                                                       String preferredBluetoothTarget,
                                                       boolean suppressDucking,
                                                       boolean pinMediaToBluetooth) {
+        return applyAndroidAutoAudioTweaks(notificationRouteMode, selectedKey, preferredBluetoothTarget,
+                suppressDucking, pinMediaToBluetooth, () -> true);
+    }
+
+    RootShell.ShellResult applyAndroidAutoAudioTweaks(String notificationRouteMode,
+                                                      String selectedKey,
+                                                      String preferredBluetoothTarget,
+                                                      boolean suppressDucking,
+                                                      boolean pinMediaToBluetooth,
+                                                      RootShell.AudioTweakGuard mutationGuard) {
+        try {
+            if (isCallOrCommunicationActive()) {
+                return RootShell.ShellResult.failure("Communication is active; automatic root audio tweaks were left unchanged.");
+            }
+        } catch (RuntimeException unsafeMode) {
+            return RootShell.ShellResult.failure("Cannot verify a safe audio mode; automatic root audio tweaks were not applied.");
+        }
         RouteDevice notificationDevice = notificationRouteDevice(
                 notificationRouteMode,
                 selectedKey,
                 preferredBluetoothTarget
         );
         boolean routeNotifications = notificationDevice != null && notificationDevice.audioSystemOutputDevice() != 0;
+        if (notificationRouteMode != null && !AppPrefs.NOTIFICATION_ROUTE_OFF.equals(notificationRouteMode)
+                && !routeNotifications) {
+            return RootShell.ShellResult.failure("The requested notification output is unavailable; audio tweaks were not applied.");
+        }
         int notificationAudioSystemDevice = routeNotifications ? notificationDevice.audioSystemOutputDevice() : 0;
         String notificationAddress = routeNotifications ? notificationDevice.address() : "";
 
@@ -243,6 +289,9 @@ final class AudioRouteController {
                 preferredBluetoothTarget
         );
         boolean routeMedia = mediaDevice != null && mediaDevice.audioSystemOutputDevice() != 0;
+        if (pinMediaToBluetooth && !routeMedia) {
+            return RootShell.ShellResult.failure("The saved Bluetooth media output is unavailable; media pinning was not applied.");
+        }
         int mediaAudioSystemDevice = routeMedia ? mediaDevice.audioSystemOutputDevice() : 0;
         String mediaAddress = routeMedia ? mediaDevice.address() : "";
         return rootShell.applyAndroidAutoAudioTweaks(
@@ -252,7 +301,15 @@ final class AudioRouteController {
                 suppressDucking,
                 routeMedia,
                 mediaAudioSystemDevice,
-                mediaAddress
+                mediaAddress,
+                () -> {
+                    try {
+                        return mutationGuard != null && mutationGuard.permitsMutation()
+                                && !isCallOrCommunicationActive();
+                    } catch (RuntimeException unsafeMode) {
+                        return false;
+                    }
+                }
         );
     }
 
@@ -265,74 +322,254 @@ final class AudioRouteController {
         return audioManager.isMusicActive();
     }
 
-    String enableMediaBoost(boolean enableDynamicsProcessing) {
-        StringBuilder summary = new StringBuilder();
-        try {
-            if (mediaBoost == null) {
-                mediaBoost = new LoudnessEnhancer(GLOBAL_AUDIO_SESSION);
+    MediaLevelerActivation enableMediaBoost(String levelerMode) {
+        return enableMediaBoost(levelerMode, false, 0f);
+    }
+
+    /** Uses one ordered dynamics chain for optional riding EQ and music leveling. */
+    MediaLevelerActivation enableMediaBoost(String levelerMode, boolean ridingEqEnabled,
+                                            float speedMps) {
+        MediaLevelerProfile profile = MediaLevelerProfile.forMode(levelerMode);
+        if (RidingEqCurve.conflictsWithLegacyGain(profile.mode, ridingEqEnabled)) {
+            disableMediaBoost();
+            ridingEqDetail = "ridingEq=unavailable legacy_gain_only_conflict";
+            activeMediaLevelerActivation = MediaLevelerActivation.failed(
+                    profile.mode, "dynamics", ridingEqDetail);
+            return activeMediaLevelerActivation;
+        }
+        ridingEqRequested = ridingEqEnabled;
+        ridingEqSpeedMps = RidingEqCurve.usableSpeed(speedMps);
+        ridingEqDetail = ridingEqEnabled ? "ridingEq=pending" : "ridingEq=off";
+        if (!profile.anyProcessingEnabled() && !ridingEqEnabled) {
+            String cleanup = disableMediaBoost();
+            activeMediaLevelerActivation = MediaLevelerActivation.off(profile.mode, cleanup);
+            return activeMediaLevelerActivation;
+        }
+
+        if (profile.dynamicsEnabled || ridingEqEnabled) {
+            String dynamicsFailure;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                // Never stack LoudnessEnhancer with DynamicsProcessing. Android does not
+                // guarantee ordering between independent session-zero insert effects.
+                releaseMediaBoostQuietly();
+                try {
+                    String detail = enableDynamicsBoost(profile);
+                    activeMediaLevelerActivation = MediaLevelerActivation.active(
+                            profile.mode,
+                            "dynamics",
+                            detail + " " + profile.summary()
+                    );
+                    return activeMediaLevelerActivation;
+                } catch (RuntimeException e) {
+                    releaseDynamicsBoostQuietly();
+                    dynamicsFailure = shortMessage(e);
+                }
+            } else {
+                dynamicsFailure = "requires_api_28 device_api=" + Build.VERSION.SDK_INT;
             }
-            mediaBoost.setTargetGain(MEDIA_BOOST_GAIN_MB);
-            mediaBoost.setEnabled(true);
-            summary.append("loudness=on gainMb=").append((int) mediaBoost.getTargetGain());
+
+            if (ridingEqEnabled) {
+                ridingEqDetail = "ridingEq=unavailable dynamics_unavailable=" + dynamicsFailure;
+            }
+            activeMediaLevelerActivation = MediaLevelerActivation.failed(
+                    profile.mode,
+                    "dynamics",
+                    "bypassed dynamics_unavailable=" + dynamicsFailure
+            );
+            return activeMediaLevelerActivation;
+        }
+
+        return enableGainOnlyProcessor(profile, profile.loudnessGainMb);
+    }
+
+    /** Describes the leveler tuning currently applied, for diagnostics output. */
+    String activeLevelerSummary() {
+        return activeMediaLevelerActivation.summary();
+    }
+
+    /**
+     * Updates an already attached chain without recreating it for every speed sample.
+     * A false result means the monitor must configure/retry the requested architecture.
+     * This never creates an effect, starts capture, changes routes, or writes stream volume.
+     */
+    boolean setRidingEq(boolean enabled, float speedMps) {
+        ridingEqRequested = enabled;
+        ridingEqSpeedMps = RidingEqCurve.usableSpeed(speedMps);
+        if (dynamicsBoost == null || activeDynamicsProfile == null) {
+            ridingEqDetail = enabled ? "ridingEq=pending dynamics_not_attached" : "ridingEq=off";
+            return !enabled;
+        }
+        if (enabled && !dynamicsRidingEqArchitecture) {
+            ridingEqDetail = "ridingEq=pending architecture_reconfiguration_required";
+            return false;
+        }
+        try {
+            if (enabled == dynamicsAppliedRidingEqEnabled
+                    && (!enabled || Float.compare(ridingEqSpeedMps, dynamicsAppliedRidingEqSpeedMps) == 0)) {
+                requireEffectEnabled(dynamicsBoost, AudioEffect.SUCCESS);
+                return true;
+            }
+            applyDynamicsSettings(activeDynamicsProfile);
+            requireEffectEnabled(dynamicsBoost, AudioEffect.SUCCESS);
+            activeMediaLevelerActivation = MediaLevelerActivation.active(
+                    activeDynamicsProfile.mode, "dynamics",
+                    dynamicsDescription(activeDynamicsProfile) + " " + activeDynamicsProfile.summary());
+            return true;
         } catch (RuntimeException e) {
+            String mode = activeDynamicsProfile.mode;
+            releaseDynamicsBoostQuietly();
+            ridingEqDetail = "ridingEq=failed error=" + shortMessage(e);
+            activeMediaLevelerActivation = MediaLevelerActivation.failed(
+                    mode, "dynamics", ridingEqDetail);
+            return false;
+        }
+    }
+
+    String ridingEqStatus() {
+        return ridingEqDetail;
+    }
+
+    /** Re-checks ownership because another global-session effect can take control at runtime. */
+    MediaLevelerActivation inspectMediaLeveler() {
+        if (!activeMediaLevelerActivation.processingActive()) {
+            return activeMediaLevelerActivation;
+        }
+        AudioEffect effect = "dynamics".equals(activeMediaLevelerActivation.processor)
+                ? dynamicsBoost
+                : mediaBoost;
+        try {
+            if (effect == null) {
+                throw new IllegalStateException("effect_missing");
+            }
+            if (!effect.hasControl()) {
+                throw new IllegalStateException("effect_control_lost");
+            }
+            if (!effect.getEnabled()) {
+                throw new IllegalStateException("effect_reported_disabled");
+            }
+            return activeMediaLevelerActivation;
+        } catch (RuntimeException e) {
+            String requestedMode = activeMediaLevelerActivation.requestedMode;
+            String processor = activeMediaLevelerActivation.processor;
             releaseMediaBoostQuietly();
-            summary.append("loudness=failed ").append(shortMessage(e));
+            releaseDynamicsBoostQuietly();
+            ridingEqDetail = ridingEqRequested
+                    ? "ridingEq=unavailable runtime_loss=" + shortMessage(e) : "ridingEq=off";
+            activeMediaLevelerActivation = MediaLevelerActivation.failed(
+                    requestedMode,
+                    processor,
+                    "runtime_loss=" + shortMessage(e)
+            );
+            return activeMediaLevelerActivation;
         }
-        summary.append(" ");
-        if (enableDynamicsProcessing) {
-            summary.append(enableDynamicsBoost());
-        } else {
-            summary.append(disableDynamicsBoost());
-        }
-        return summary.toString();
     }
 
     String disableMediaBoost() {
+        ridingEqRequested = false;
+        ridingEqSpeedMps = 0f;
+        ridingEqDetail = "ridingEq=off";
         StringBuilder summary = new StringBuilder();
         if (mediaBoost == null) {
             summary.append("loudness=off already");
         } else {
+            LoudnessEnhancer effect = mediaBoost;
+            mediaBoost = null;
             try {
-                mediaBoost.setEnabled(false);
-                mediaBoost.release();
+                effect.setEnabled(false);
                 summary.append("loudness=off");
             } catch (RuntimeException e) {
                 summary.append("loudness=clear_failed ").append(shortMessage(e));
-            } finally {
-                mediaBoost = null;
+            }
+            try {
+                effect.release();
+            } catch (RuntimeException e) {
+                summary.append(" release_failed=").append(shortMessage(e));
             }
         }
         summary.append(" ").append(disableDynamicsBoost());
+        activeMediaLevelerActivation = MediaLevelerActivation.off(
+                MediaLevelerProfile.MODE_OFF,
+                summary.toString()
+        );
         return summary.toString();
     }
 
-    private String enableDynamicsBoost() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            return "dynamics=unavailable";
-        }
+    private MediaLevelerActivation enableGainOnlyProcessor(MediaLevelerProfile profile,
+                                                           int targetGainMb) {
+        releaseDynamicsBoostQuietly();
         try {
-            if (dynamicsBoost == null) {
-                DynamicsProcessing.Config config = new DynamicsProcessing.Config.Builder(
-                        DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
-                        2,
-                        false,
-                        0,
-                        true,
-                        1,
-                        false,
-                        0,
-                        true
-                )
-                        .setInputGainAllChannelsTo(DYNAMICS_INPUT_GAIN_DB)
-                        .build();
-                dynamicsBoost = new DynamicsProcessing(0, GLOBAL_AUDIO_SESSION, config);
+            if (mediaBoost == null) {
+                mediaBoost = new LoudnessEnhancer(GLOBAL_AUDIO_SESSION);
             }
-            applyDynamicsSettings();
-            dynamicsBoost.setEnabled(true);
-            return "dynamics=on inputGainDb=" + DYNAMICS_INPUT_GAIN_DB;
+            mediaBoost.setTargetGain(targetGainMb);
+            requireEffectEnabled(mediaBoost, mediaBoost.setEnabled(true));
+            String detail = "gainMb=" + (int) mediaBoost.getTargetGain()
+                    + " requested_no_song_matching";
+            activeMediaLevelerActivation =
+                    MediaLevelerActivation.degraded(profile.mode, "gain_only", detail);
+            return activeMediaLevelerActivation;
         } catch (RuntimeException e) {
+            releaseMediaBoostQuietly();
+            activeMediaLevelerActivation = MediaLevelerActivation.failed(
+                    profile.mode,
+                    "gain_only",
+                    "error=" + shortMessage(e)
+            );
+            return activeMediaLevelerActivation;
+        }
+    }
+
+    @SuppressLint({"NewApi", "InlinedApi"})
+    private String enableDynamicsBoost(MediaLevelerProfile profile) {
+        if (dynamicsBoost != null && dynamicsRidingEqArchitecture != ridingEqRequested) {
             releaseDynamicsBoostQuietly();
-            return "dynamics=failed " + shortMessage(e);
+        }
+        if (dynamicsBoost == null) {
+            DynamicsProcessing.Config config = new DynamicsProcessing.Config.Builder(
+                    // AOSP's legacy and current default implementations reliably construct
+                    // the frequency-resolution engine; the time-resolution variant can be
+                    // advertised by the API yet rejected or left uninitialized by the effect.
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                    MediaLevelerProfile.DYNAMICS_CHANNEL_COUNT,
+                    ridingEqRequested,
+                    ridingEqRequested ? RidingEqCurve.BAND_COUNT : 0,
+                    MediaLevelerProfile.DYNAMICS_MBC_IN_USE,
+                    MediaLevelerProfile.DYNAMICS_MBC_BAND_COUNT,
+                    false,
+                    0,
+                    MediaLevelerProfile.DYNAMICS_LIMITER_IN_USE
+            )
+                    .setInputGainAllChannelsTo(profile.inputGainDb
+                            + (ridingEqRequested ? RidingEqCurve.inputHeadroomDb(ridingEqSpeedMps) : 0f))
+                    .build();
+            dynamicsBoost = new DynamicsProcessing(0, GLOBAL_AUDIO_SESSION, config);
+            dynamicsRidingEqArchitecture = ridingEqRequested;
+            dynamicsAppliedInputGainDb = profile.inputGainDb
+                    + (ridingEqRequested ? RidingEqCurve.inputHeadroomDb(ridingEqSpeedMps) : 0f);
+        }
+        activeDynamicsProfile = profile;
+        applyDynamicsSettings(profile);
+        requireEffectEnabled(dynamicsBoost, dynamicsBoost.setEnabled(true));
+        return dynamicsDescription(profile);
+    }
+
+    private String dynamicsDescription(MediaLevelerProfile profile) {
+        return "architecture=frequency mbc=off limiter="
+                + (profile.dynamicsEnabled ? "stereo_linked" : "off")
+                + " inputGainDb=" + (profile.inputGainDb
+                + (ridingEqRequested ? RidingEqCurve.inputHeadroomDb(ridingEqSpeedMps) : 0f))
+                + " " + ridingEqDetail;
+    }
+
+    private void requireEffectEnabled(AudioEffect effect, int enableStatus) {
+        if (enableStatus != AudioEffect.SUCCESS) {
+            throw new IllegalStateException("enable_status=" + enableStatus);
+        }
+        if (!effect.hasControl()) {
+            throw new IllegalStateException("effect_control_lost");
+        }
+        if (!effect.getEnabled()) {
+            throw new IllegalStateException("effect_reported_disabled");
         }
     }
 
@@ -340,51 +577,30 @@ final class AudioRouteController {
         if (dynamicsBoost == null) {
             return "dynamics=off already";
         }
+        DynamicsProcessing effect = dynamicsBoost;
+        dynamicsBoost = null;
+        dynamicsRidingEqArchitecture = false;
+        dynamicsAppliedInputGainDb = 0f;
+        dynamicsAppliedRidingEqEnabled = false;
+        dynamicsAppliedRidingEqSpeedMps = 0f;
+        activeDynamicsProfile = null;
+        String summary = "dynamics=off";
         try {
-            dynamicsBoost.setEnabled(false);
-            dynamicsBoost.release();
-            return "dynamics=off";
+            effect.setEnabled(false);
         } catch (RuntimeException e) {
-            return "dynamics=clear_failed " + shortMessage(e);
-        } finally {
-            dynamicsBoost = null;
+            summary = "dynamics=clear_failed " + shortMessage(e);
         }
-    }
-
-    VolumeAdjustment ensureMusicVolumeAtLeastPercent(int percent) {
-        int maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        int currentVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
-        int safePercent = Math.max(0, Math.min(percent, 100));
-        int targetVolume = Math.max(0, Math.min(maxVolume, Math.round(maxVolume * safePercent / 100f)));
-        if (currentVolume < targetVolume) {
-            setMusicStreamVolume(targetVolume);
-            return new VolumeAdjustment(currentVolume, targetVolume, maxVolume, true);
+        try {
+            effect.release();
+        } catch (RuntimeException e) {
+            summary += " release_failed=" + shortMessage(e);
         }
-        return new VolumeAdjustment(currentVolume, currentVolume, maxVolume, false);
-    }
-
-    String restoreMusicVolumeIfStillAt(int expectedVolume, int restoreVolume) {
-        if (restoreVolume < 0) {
-            return "musicVolumeRestore=skipped";
-        }
-        int currentVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
-        int maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        if (currentVolume == expectedVolume) {
-            setMusicStreamVolume(restoreVolume);
-            return "musicVolumeRestore=restored " + restoreVolume + "/" + maxVolume;
-        }
-        return "musicVolumeRestore=left_alone current=" + currentVolume + "/" + maxVolume
-                + " expected=" + expectedVolume
-                + " restore=" + restoreVolume;
+        return summary;
     }
 
     String musicVolumeSummary() {
         return audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 + "/" + audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-    }
-
-    int musicStreamVolume() {
-        return audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
     }
 
     String reassertBluetoothMediaPath(String selectedKey, String preferredBluetoothTarget) {
@@ -402,20 +618,12 @@ final class AudioRouteController {
             result.append(" setParameters(A2dpSuspended=false)=").append(shortMessage(e));
         }
 
-        try {
-            Method method = AudioManager.class.getDeclaredMethod("setBluetoothA2dpOn", boolean.class);
-            method.setAccessible(true);
-            method.invoke(audioManager, true);
-            result.append(" setBluetoothA2dpOn(true)=ok");
-        } catch (Throwable e) {
-            result.append(" setBluetoothA2dpOn(true)=").append(shortMessage(e));
-        }
         return result.toString();
     }
 
     boolean selectedRouteIsBluetoothSco(String selectedKey, String preferredBluetoothTarget) {
         RouteDevice selected = findSelected(listRouteDevices(), selectedKey, preferredBluetoothTarget);
-        return selected.isBluetoothSco();
+        return selected != null && selected.isBluetoothSco();
     }
 
     boolean selectedRouteIsUnmatchedBluetoothScoFallback(String selectedKey, String preferredBluetoothTarget) {
@@ -427,12 +635,12 @@ final class AudioRouteController {
             return false;
         }
         RouteDevice selected = findSelected(routeDevices, selectedKey, preferredBluetoothTarget);
-        return selected.isBluetoothSco();
+        return selected != null && selected.isBluetoothSco();
     }
 
     String selectedRouteDetail(String selectedKey, String preferredBluetoothTarget) {
         RouteDevice selected = findSelected(listRouteDevices(), selectedKey, preferredBluetoothTarget);
-        return selected.detailLabel();
+        return selected == null ? "Saved communication route unavailable" : selected.detailLabel();
     }
 
     boolean isCurrentCommunicationRouteBluetoothSco() {
@@ -444,10 +652,23 @@ final class AudioRouteController {
     }
 
     boolean isCallOrCommunicationActive() {
-        int mode = audioManager.getMode();
-        return mode == AudioManager.MODE_IN_CALL
-                || mode == AudioManager.MODE_IN_COMMUNICATION
-                || mode == AudioManager.MODE_RINGTONE;
+        return isAutomaticRoutingProtectedForMode(audioManager.getMode());
+    }
+
+    boolean isCallOrRingingActive() {
+        return isOwnedRouteCleanupProtectedForMode(audioManager.getMode());
+    }
+
+    static boolean isAutomaticRoutingProtectedForMode(int mode) {
+        // Screening, redirected calls, Assistant modes, and future modes must also yield
+        // to the platform. Only normal mode is safe for automatic audio changes.
+        return mode != AudioManager.MODE_NORMAL;
+    }
+
+    static boolean isOwnedRouteCleanupProtectedForMode(int mode) {
+        // Settings restore may unwind our own legacy MODE_IN_COMMUNICATION request.
+        // Its caller must verify route ownership before using that one exception.
+        return mode != AudioManager.MODE_NORMAL && mode != AudioManager.MODE_IN_COMMUNICATION;
     }
 
     String audioModeSummary() {
@@ -461,6 +682,12 @@ final class AudioRouteController {
                 return "MODE_IN_CALL";
             case AudioManager.MODE_IN_COMMUNICATION:
                 return "MODE_IN_COMMUNICATION";
+            case AudioManager.MODE_CALL_SCREENING:
+                return "MODE_CALL_SCREENING";
+            case AudioManager.MODE_CALL_REDIRECT:
+                return "MODE_CALL_REDIRECT";
+            case AudioManager.MODE_COMMUNICATION_REDIRECT:
+                return "MODE_COMMUNICATION_REDIRECT";
             default:
                 return "mode=" + mode;
         }
@@ -493,36 +720,22 @@ final class AudioRouteController {
         }
     }
 
-    private RouteDevice findSelected(List<RouteDevice> devices, String selectedKey, String preferredBluetoothTarget) {
-        RouteDevice targetMatch = findBluetoothTarget(devices, preferredBluetoothTarget);
-        if (targetMatch != null) {
-            return targetMatch;
+    static RouteDevice findSelected(List<RouteDevice> devices, String selectedKey, String preferredBluetoothTarget) {
+        if (devices == null || devices.isEmpty()) {
+            return null;
         }
-
         if (hasPreferredTarget(preferredBluetoothTarget)) {
-            RouteDevice bluetoothFallback = firstBluetoothRoute(devices);
-            if (bluetoothFallback != null) {
-                return bluetoothFallback;
-            }
+            // A media-only target may be connected without exposing a communication route.
+            // Never replace that explicit target with another headset or the phone.
+            return findBluetoothTarget(devices, preferredBluetoothTarget);
         }
-
-        if (selectedKey != null) {
-            for (RouteDevice device : devices) {
-                if (selectedKey.equals(device.key())) {
-                    return device;
-                }
-            }
+        if (selectedKey != null && !selectedKey.trim().isEmpty()) {
+            return findDeviceByKey(devices, selectedKey);
         }
-
-        for (RouteDevice device : devices) {
-            if (device.isBluetooth()) {
-                return device;
-            }
-        }
-        return devices.get(0);
+        return firstBluetoothRoute(devices);
     }
 
-    private RouteDevice firstBluetoothRoute(List<RouteDevice> devices) {
+    private static RouteDevice firstBluetoothRoute(List<RouteDevice> devices) {
         for (RouteDevice device : devices) {
             if (device.isBluetooth()) {
                 return device;
@@ -531,7 +744,7 @@ final class AudioRouteController {
         return null;
     }
 
-    private RouteDevice findBluetoothTarget(List<RouteDevice> devices, String preferredBluetoothTarget) {
+    private static RouteDevice findBluetoothTarget(List<RouteDevice> devices, String preferredBluetoothTarget) {
         if (!hasPreferredTarget(preferredBluetoothTarget)) {
             return null;
         }
@@ -642,7 +855,7 @@ final class AudioRouteController {
         return null;
     }
 
-    private RouteDevice findDeviceByKey(List<RouteDevice> devices, String selectedKey) {
+    private static RouteDevice findDeviceByKey(List<RouteDevice> devices, String selectedKey) {
         if (selectedKey == null) {
             return null;
         }
@@ -654,7 +867,7 @@ final class AudioRouteController {
         return null;
     }
 
-    private boolean hasPreferredTarget(String preferredBluetoothTarget) {
+    private static boolean hasPreferredTarget(String preferredBluetoothTarget) {
         return preferredBluetoothTarget != null && preferredBluetoothTarget.trim().length() > 0;
     }
 
@@ -670,16 +883,6 @@ final class AudioRouteController {
         return message.replace('\n', ' ');
     }
 
-    private void setMusicStreamVolume(int volume) {
-        int maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        int safeVolume = Math.max(0, Math.min(volume, maxVolume));
-        audioManager.setStreamVolume(
-                AudioManager.STREAM_MUSIC,
-                safeVolume,
-                AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE
-        );
-    }
-
     private void releaseMediaBoostQuietly() {
         if (mediaBoost == null) {
             return;
@@ -693,30 +896,52 @@ final class AudioRouteController {
         }
     }
 
-    private void applyDynamicsSettings() {
+    private void applyDynamicsSettings(MediaLevelerProfile profile) {
         if (dynamicsBoost == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             return;
         }
-        dynamicsBoost.setInputGainAllChannelsTo(DYNAMICS_INPUT_GAIN_DB);
+        boolean eqEnabled = ridingEqRequested && dynamicsRidingEqArchitecture;
+        float targetInputGainDb = profile.inputGainDb
+                + (eqEnabled ? RidingEqCurve.inputHeadroomDb(ridingEqSpeedMps) : 0f);
+        // Attenuate before increasing any band, and restore gain only after cutting/disabling
+        // the previous shape. Separate parameter writes must not expose uncompensated boosts.
+        dynamicsBoost.setInputGainAllChannelsTo(Math.min(dynamicsAppliedInputGainDb, targetInputGainDb));
+        if (dynamicsRidingEqArchitecture) {
+            DynamicsProcessing.Eq eq = new DynamicsProcessing.Eq(true, eqEnabled, RidingEqCurve.BAND_COUNT);
+            float[] gains = RidingEqCurve.gainsForSpeed(ridingEqSpeedMps);
+            for (int band = 0; band < RidingEqCurve.BAND_COUNT; band++) {
+                eq.setBand(band, new DynamicsProcessing.EqBand(
+                        true, RidingEqCurve.cutoffHz(band), eqEnabled ? gains[band] : 0f));
+            }
+            dynamicsBoost.setPreEqAllChannelsTo(eq);
+            ridingEqDetail = eqEnabled
+                    ? "ridingEq=on speedMps=" + ridingEqSpeedMps
+                    + " gainsDb=" + java.util.Arrays.toString(gains)
+                    + " headroomDb=" + RidingEqCurve.inputHeadroomDb(ridingEqSpeedMps)
+                    : "ridingEq=off";
+        } else {
+            ridingEqDetail = "ridingEq=off";
+        }
 
-        DynamicsProcessing.MbcBand band = dynamicsBoost.getMbcBandByChannelIndex(0, 0);
-        band.setPreGain(DYNAMICS_MBC_PRE_GAIN_DB);
-        band.setPostGain(DYNAMICS_MBC_POST_GAIN_DB);
-        band.setThreshold(DYNAMICS_MBC_THRESHOLD_DB);
-        band.setRatio(DYNAMICS_MBC_RATIO);
-        band.setAttackTime(8.0f);
-        band.setReleaseTime(120.0f);
-        band.setNoiseGateThreshold(-80.0f);
-        band.setExpanderRatio(1.0f);
-        dynamicsBoost.setMbcBandAllChannelsTo(0, band);
-
+        // MBC has no public cross-channel link control. Using only the final linked limiter
+        // gives both stereo channels one attenuation factor and avoids changing their balance.
+        // With riding EQ disabled, input/post gain remain unity as before. Optional EQ has
+        // matching input headroom for its largest band boost; this is not true-peak analysis.
         DynamicsProcessing.Limiter limiter = dynamicsBoost.getLimiterByChannelIndex(0);
-        limiter.setThreshold(DYNAMICS_LIMITER_THRESHOLD_DB);
-        limiter.setRatio(DYNAMICS_LIMITER_RATIO);
-        limiter.setAttackTime(1.0f);
-        limiter.setReleaseTime(60.0f);
-        limiter.setPostGain(0.0f);
+        if (profile.dynamicsEnabled) {
+            limiter.setLinkGroup(profile.limiterLinkGroup);
+            limiter.setThreshold(profile.limiterThresholdDb);
+            limiter.setRatio(profile.limiterRatio);
+            limiter.setAttackTime(profile.limiterAttackMs);
+            limiter.setReleaseTime(profile.limiterReleaseMs);
+            limiter.setPostGain(profile.limiterPostGainDb);
+        }
+        limiter.setEnabled(profile.dynamicsEnabled);
         dynamicsBoost.setLimiterAllChannelsTo(limiter);
+        dynamicsBoost.setInputGainAllChannelsTo(targetInputGainDb);
+        dynamicsAppliedInputGainDb = targetInputGainDb;
+        dynamicsAppliedRidingEqEnabled = eqEnabled;
+        dynamicsAppliedRidingEqSpeedMps = ridingEqSpeedMps;
     }
 
     private void releaseDynamicsBoostQuietly() {
@@ -729,6 +954,11 @@ final class AudioRouteController {
             // Best-effort cleanup after audio effect failure.
         } finally {
             dynamicsBoost = null;
+            dynamicsRidingEqArchitecture = false;
+            dynamicsAppliedInputGainDb = 0f;
+            dynamicsAppliedRidingEqEnabled = false;
+            dynamicsAppliedRidingEqSpeedMps = 0f;
+            activeDynamicsProfile = null;
         }
     }
 
@@ -839,22 +1069,72 @@ final class AudioRouteController {
         }
     }
 
-    static final class VolumeAdjustment {
-        final int previousVolume;
-        final int currentVolume;
-        final int maxVolume;
-        final boolean changed;
+    enum MediaLevelerStatus {
+        OFF,
+        ACTIVE,
+        DEGRADED,
+        FAILED
+    }
 
-        VolumeAdjustment(int previousVolume, int currentVolume, int maxVolume, boolean changed) {
-            this.previousVolume = previousVolume;
-            this.currentVolume = currentVolume;
-            this.maxVolume = maxVolume;
-            this.changed = changed;
+    static final class MediaLevelerActivation {
+        final MediaLevelerStatus status;
+        final String requestedMode;
+        final String processor;
+        final String detail;
+
+        private MediaLevelerActivation(MediaLevelerStatus status, String requestedMode,
+                                       String processor, String detail) {
+            this.status = status;
+            this.requestedMode = requestedMode == null ? MediaLevelerProfile.DEFAULT_MODE : requestedMode;
+            this.processor = processor == null ? "none" : processor;
+            this.detail = detail == null ? "" : detail;
+        }
+
+        static MediaLevelerActivation off(String requestedMode, String detail) {
+            return new MediaLevelerActivation(
+                    MediaLevelerStatus.OFF,
+                    requestedMode,
+                    "none",
+                    detail
+            );
+        }
+
+        static MediaLevelerActivation active(String requestedMode, String processor, String detail) {
+            return new MediaLevelerActivation(
+                    MediaLevelerStatus.ACTIVE,
+                    requestedMode,
+                    processor,
+                    detail
+            );
+        }
+
+        static MediaLevelerActivation degraded(String requestedMode, String processor, String detail) {
+            return new MediaLevelerActivation(
+                    MediaLevelerStatus.DEGRADED,
+                    requestedMode,
+                    processor,
+                    detail
+            );
+        }
+
+        static MediaLevelerActivation failed(String requestedMode, String processor, String detail) {
+            return new MediaLevelerActivation(
+                    MediaLevelerStatus.FAILED,
+                    requestedMode,
+                    processor,
+                    detail
+            );
+        }
+
+        boolean processingActive() {
+            return status == MediaLevelerStatus.ACTIVE || status == MediaLevelerStatus.DEGRADED;
         }
 
         String summary() {
-            return "musicVolume=" + currentVolume + "/" + maxVolume
-                    + (changed ? " raisedFrom=" + previousVolume : " unchanged");
+            return "levelerStatus=" + status.name().toLowerCase(java.util.Locale.US)
+                    + " requested=" + requestedMode
+                    + " processor=" + processor
+                    + " " + detail;
         }
     }
 }

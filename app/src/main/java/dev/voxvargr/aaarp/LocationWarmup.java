@@ -43,6 +43,8 @@ final class LocationWarmup {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    boolean isActive() { return active; }
+
     static boolean hasBackgroundLocationPermission(Context context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return true;

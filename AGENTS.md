@@ -2,7 +2,7 @@
 
 Read AAARP-MACHINE-HANDOFF.txt first, then migration/CURRENT-ARCHITECTURE.txt and migration/DATA-INVENTORY.txt. The two dated historical handoffs explain past investigations; verify their claims against current source and the actual phone before treating them as current bugs.
 
-The active source comes from GitHub main commit 7a60777503ffcf94e48011dfa6f3d5da1eb01ad2, with migration documentation/data added. migration/local-prototype-snapshot is an older preserved prototype, never a replacement for the active app. Do not merge its source over the current implementation.
+The active source was recovered from feature/consistent-perceived-loudness commit 60cd1adc7c8ce3b1793b0e0a56a4104d78076dd5, then repaired locally as 0.2.3/code 5. The supplied main 0.2.2 and both Volume 0.1.0 APKs have byte-identical DEX and resources to an isolated rebuild of that commit. The recovered Hook 0.6.0 has a documented exception-handler difference; keep the original signed hook as the physical reference. Read APK-SOURCE-VALIDATION.txt for current evidence and remaining device checks. The migration documents describe the earlier 7a60777 baseline and remain historical. migration/local-prototype-snapshot is an older preserved prototype, never a replacement for the active app. Do not merge its source over the current implementation.
 
 Preserve all five Gradle modules and existing call/ringtone/Assistant protections. Keep the real music app's Android Auto session intact. The helpers intentionally do not become media players. Hook support is version-specific and must fail closed outside its supported Android Auto internals.
 
